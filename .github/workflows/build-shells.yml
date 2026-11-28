@@ -6,10 +6,18 @@ name: build-shells
 #
 # The Android SDK lives only here: it is pre-installed on GitHub-hosted runners
 # and must never be redistributed in an artifact or npm package.
+#
+# A pushed vX.Y.Z tag also publishes @narraleaf/studio-shell (the `publish` job,
+# see RELEASING.md): the templates this very run built are packed with their
+# manifest and published to npm through trusted publishing, then mirrored to
+# GitHub Packages. Run by hand on master, the same job rehearses and uploads
+# nothing. npm's trust is bound to this file name and to the `npm` environment;
+# renaming either breaks publishing.
 
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -243,3 +251,193 @@ jobs:
           path: out/*.zip
           if-no-files-found: error
           retention-days: 90
+
+  # Publishes @narraleaf/studio-shell from the templates the two jobs above just
+  # built, so a release can only carry templates built from the tagged commit.
+  # No npm token exists anywhere in this repository: npm trusts this file in the
+  # `npm` environment and hands the job a short-lived token for this one package.
+  # GitHub Packages takes the job's GITHUB_TOKEN. The mirror is not optional:
+  # Studio resolves the whole @narraleaf scope from GitHub Packages.
+  publish:
+    name: publish
+    needs: [android, ios]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # The environment only lets v* tags and master through, and lists every
+    # publish under the repository's Deployments.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      PACKAGE: "@narraleaf/studio-shell"
+      GHP_REGISTRY: https://npm.pkg.github.com
+    steps:
+      - uses: actions/checkout@v4
+
+      # No registry-url: setup-node would write an .npmrc with a placeholder
+      # token, and a failed token exchange would then surface as a baffling E404
+      # instead of "not logged in".
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Update npm
+        run: npm install --global npm@^11.5.1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shell-android
+          path: npm/android
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shell-ios
+          path: npm/ios
+
+      - name: Write the manifest and pack
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l npm/android npm/ios
+          node scripts/make-manifest.js
+          # Packing never runs prepublishOnly, which would pull templates from
+          # some other run through gh; the ones from this run are already here.
+          file=$(cd npm && npm pack --json --pack-destination "$RUNNER_TEMP" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s)[0].filename))")
+          echo "tarball=$RUNNER_TEMP/$file" >> "$GITHUB_OUTPUT"
+          echo "Packed $file"
+
+      # GitHub Packages reads the token from the environment; nothing is written
+      # to disk with it.
+      - name: Point npm at GitHub Packages
+        shell: bash
+        run: |
+          {
+            echo "@narraleaf:registry=$GHP_REGISTRY"
+            echo '//npm.pkg.github.com/:_authToken=${GHP_TOKEN}'
+          } > "$RUNNER_TEMP/ghp.npmrc"
+
+      - name: Work out what to publish
+        id: plan
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GHP_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./npm/package.json').version")
+
+          if [ "$EVENT" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            if [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::Tag $REF_NAME does not match npm/package.json, which says $version. Tag the commit that bumps the version, as v$version."
+              exit 1
+            fi
+            dry_run=false
+          else
+            dry_run=true
+          fi
+
+          # A release goes out as latest. A prerelease goes out under its first
+          # identifier (1.1.0-beta.2 -> beta), or under next when that
+          # identifier is a number (1.1.0-0).
+          dist_tag=""
+          if [[ "$version" == *-* ]]; then
+            id=${version#*-}
+            id=${id%%.*}
+            if [[ -z "$id" || "$id" =~ ^[0-9]+$ ]]; then dist_tag=next; else dist_tag=$id; fi
+          fi
+
+          status=$(curl -s -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@narraleaf%2fstudio-shell/$version")
+          case "$status" in
+            200) on_npm=true ;;
+            404) on_npm=false ;;
+            *) echo "::error::npm answered $status for $PACKAGE@$version"; exit 1 ;;
+          esac
+
+          # Reading the package's version list doubles as the check that this
+          # repository's workflows may use the package on GitHub Packages.
+          if ! versions=$(npm view "$PACKAGE" versions --json --userconfig "$RUNNER_TEMP/ghp.npmrc" 2>"$RUNNER_TEMP/ghp-view.log"); then
+            cat "$RUNNER_TEMP/ghp-view.log"
+            echo "::error::This workflow cannot read $PACKAGE on GitHub Packages. On github.com, NarraLeaf > Packages > studio-shell > Package settings > Manage Actions access must list NarraLeaf/Studio-Shell with the Write role."
+            exit 1
+          fi
+          if VERSIONS="$versions" node -e "const v=JSON.parse(process.env.VERSIONS); process.exit([].concat(v).includes(process.argv[1]) ? 0 : 1)" "$version"; then
+            on_ghp=true
+          else
+            on_ghp=false
+          fi
+
+          {
+            echo "version=$version"
+            echo "dry_run=$dry_run"
+            echo "dist_tag=$dist_tag"
+            echo "on_npm=$on_npm"
+            echo "on_ghp=$on_ghp"
+          } >> "$GITHUB_OUTPUT"
+          echo "$PACKAGE@$version, dist-tag ${dist_tag:-latest}, dry run: $dry_run, already on npm: $on_npm, already on GitHub Packages: $on_ghp"
+
+      - name: Publish to npm
+        if: steps.plan.outputs.dry_run == 'true' || steps.plan.outputs.on_npm == 'false'
+        shell: bash
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          DRY_RUN: ${{ steps.plan.outputs.dry_run }}
+          DIST_TAG: ${{ steps.plan.outputs.dist_tag }}
+          ON_NPM: ${{ steps.plan.outputs.on_npm }}
+        run: |
+          set -euo pipefail
+          args=(publish "$TARBALL" --access public --loglevel verbose)
+          if [ -n "$DIST_TAG" ]; then args+=(--tag "$DIST_TAG"); fi
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+            # A rehearsal of a version that is already out would stop at npm's
+            # "cannot publish over" check before reaching the token exchange.
+            # --force skips that check only; with --dry-run nothing is uploaded.
+            if [ "$ON_NPM" = "true" ]; then args+=(--force); fi
+          fi
+
+          npm "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/publish.log"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            # A real publish without a token fails on its own; a dry run only
+            # warns. Check that npm actually got a token from the exchange.
+            if ! grep -q "oidc Successfully retrieved and set token" "$RUNNER_TEMP/publish.log"; then
+              echo "::error::npm did not get a publish token through trusted publishing. On npmjs.com, @narraleaf/studio-shell > Settings > Trusted publishing must name GitHub Actions, NarraLeaf / Studio-Shell, workflow build-shells.yml, environment npm, with npm publish allowed."
+              exit 1
+            fi
+            echo "Rehearsed $PACKAGE@$VERSION: templates built and packed, npm issued a publish token, GitHub Packages is readable. Nothing was uploaded." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Published $PACKAGE@$VERSION to npm under ${DIST_TAG:-latest}. It can take a few minutes to show." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Mirror to GitHub Packages
+        if: steps.plan.outputs.dry_run == 'false' && steps.plan.outputs.on_ghp == 'false'
+        shell: bash
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          DIST_TAG: ${{ steps.plan.outputs.dist_tag }}
+          GHP_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(publish "$TARBALL" --access public --registry "$GHP_REGISTRY" --userconfig "$RUNNER_TEMP/ghp.npmrc")
+          if [ -n "$DIST_TAG" ]; then args+=(--tag "$DIST_TAG"); fi
+          npm "${args[@]}"
+          echo "Mirrored $PACKAGE@$VERSION to GitHub Packages." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Nothing to publish
+        if: steps.plan.outputs.dry_run == 'false' && steps.plan.outputs.on_npm == 'true' && steps.plan.outputs.on_ghp == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: echo "$PACKAGE@$VERSION is already on npm and GitHub Packages; nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Explain a failed publish
+        if: failure() && steps.plan.outputs.dry_run == 'false'
+        run: |
+          echo "::error::If npm said ENEEDAUTH, E401, E403 or E404 while publishing to npm, the token exchange failed: on npmjs.com, @narraleaf/studio-shell > Settings > Trusted publishing must name GitHub Actions, NarraLeaf / Studio-Shell, workflow build-shells.yml, environment npm, with npm publish allowed. If the GitHub Packages mirror failed, NarraLeaf/Studio-Shell needs the Write role under the package's Manage Actions access. Re-run the failed jobs once fixed; a version already on a registry is skipped there."

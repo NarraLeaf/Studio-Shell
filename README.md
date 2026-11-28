@@ -73,23 +73,50 @@ xcodebuild -project ios/Shell.xcodeproj -target Shell \
 
 ## Releasing
 
-```sh
-cd npm && npm publish --access public
-```
+GitHub Actions publishes the package; nobody needs an npm account, a token or a
+2FA code, and anyone who can push to this repository can release:
 
-That is the whole thing. `npm/`'s `prepublishOnly` fetches the latest green
-build's artifacts (via the `gh` CLI) and regenerates `manifest.json` from them
-before the tarball is packed, so a publish cannot ship stale, partial or
-hand-edited templates — and it fails closed if the artifacts are not there. The
-templates are data; nothing is compiled at publish time.
+1. Bump `version` in `npm/package.json` and commit it to `master` as
+   `publish: X.Y.Z`.
+2. Tag that commit and push both:
+
+   ```sh
+   git tag -a vX.Y.Z -m "@narraleaf/studio-shell X.Y.Z"
+   git push origin master vX.Y.Z
+   ```
+
+The tag runs `build-shells` with one more job, `publish`: once both templates
+are built and pass their assertions, it checks that the tag is `v` + the
+version in `npm/package.json`, writes `manifest.json` from the templates that
+same run built, packs them, publishes the tarball to npm through trusted
+publishing and mirrors it to GitHub Packages. Studio resolves the whole
+`@narraleaf` scope from GitHub Packages, so the mirror is part of every
+release. A version a registry already has is skipped there, so re-running a
+failed run never publishes twice; a prerelease (`1.1.0-beta.1`) goes out under
+its first identifier (`beta`) and never moves `latest`.
+
+To rehearse, run `build-shells` by hand on `master` (Actions > build-shells >
+Run workflow): it builds, packs and gets a publish token from npm, and uploads
+nothing. npm trusts exactly the file name `build-shells.yml` and the `npm`
+environment, which only lets `v*` tags and `master` through; keep both.
+
+If the `publish` job fails with ENEEDAUTH, E401, E403 or E404, the trusted
+publisher on npmjs.com (@narraleaf/studio-shell > Settings) no longer names
+GitHub Actions, `NarraLeaf` / `Studio-Shell`, `build-shells.yml`, environment
+`npm`, with npm publish allowed. If the mirror fails, `NarraLeaf/Studio-Shell`
+needs the Write role under the GitHub package's Manage Actions access. Fix it
+and re-run the failed jobs.
+
+The templates are data; nothing is compiled at publish time.
 
 `make-manifest.js` derives `manifest.json` from the built artifacts rather than
 from constants, because the Android build renames resource directories — a
 hand-written path would point at an entry that does not exist.
 
 The staged files (`npm/android`, `npm/ios`, `npm/manifest.json`) are generated,
-and git-ignored for that reason. To stage them without publishing —
-to inspect a template, or to run Studio against one:
+and git-ignored for that reason. To stage them locally from the latest green
+build (through the `gh` CLI) — to inspect a template, or to run Studio against
+one:
 
 ```sh
 npm run stage    # pull + manifest, no publish
