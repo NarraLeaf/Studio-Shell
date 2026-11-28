@@ -160,7 +160,9 @@ jobs:
 
   ios:
     name: ios
-    runs-on: macos-14
+    # macos-14 was retired: GitHub now refuses the job before it starts
+    # ("The configuration 'macos-14-arm64-us-default' is not supported").
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
